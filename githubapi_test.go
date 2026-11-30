@@ -11,8 +11,6 @@ import (
 	"testing"
 
 	keystoreclient "github.com/brotherlogic/keystore/client"
-	github "github.com/google/go-github/v50/github"
-	mock "github.com/migueleliasweb/go-github-mock/src/mock"
 
 	pb "github.com/brotherlogic/githubcard/proto"
 )
@@ -24,33 +22,6 @@ func InitTest() *GithubBridge {
 	s.SkipLog = true
 	s.SkipIssue = true
 	s.GoServer.KSclient = *keystoreclient.GetTestClient(".test")
-
-	resp := "Le0rUuTnG6ACQS9dfUTzSfHzFL2b+lCdDCHyQRplMGE="
-	mockedHTTPClient := mock.NewMockedHTTPClient(
-		mock.WithRequestMatch(
-			mock.GetReposActionsSecretsByOwnerByRepo,
-			github.Secrets{},
-		),
-
-		mock.WithRequestMatch(
-			mock.GetReposActionsSecretsPublicKeyByOwnerByRepo,
-			github.PublicKey{
-				Key:   &resp,
-				KeyID: &resp,
-			},
-		),
-
-		mock.WithRequestMatch(
-			mock.PutReposActionsSecretsByOwnerByRepoBySecretName,
-			"",
-		),
-
-		mock.WithRequestMatch(
-			mock.GetReposByOwnerByRepo,
-			github.Repository{},
-		),
-	)
-	s.client = github.NewClient(mockedHTTPClient)
 
 	return s
 }
@@ -253,5 +224,17 @@ func TestGetPullRequest(t *testing.T) {
 
 	if !pull.IsOpen {
 		t.Errorf("Pull request should be open %v", pull)
+	}
+}
+
+func TestRegisterJob(t *testing.T) {
+	s := InitTest()
+	s.getter = failGetter{}
+	resp, err := s.RegisterJob(context.Background(), &pb.RegisterRequest{Job: "home"})
+	if err != nil {
+		t.Fatalf("RegisterJob should be a no-op, got error: %v", err)
+	}
+	if resp == nil {
+		t.Fatalf("RegisterJob returned nil response")
 	}
 }
