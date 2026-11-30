@@ -69,9 +69,9 @@ var (
 	}, []string{"repo"})
 )
 
-// RegisterJob registers a job to be built
+// RegisterJob registers a job to be built (disabled)
 func (g *GithubBridge) RegisterJob(ctx context.Context, in *pb.RegisterRequest) (*pb.RegisterResponse, error) {
-	return &pb.RegisterResponse{}, g.validateJob(ctx, in.Job)
+	return &pb.RegisterResponse{}, nil
 }
 
 // DeleteIssue removes an issue

@@ -19,20 +19,16 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/net/context"
-	"golang.org/x/oauth2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	printclient "github.com/brotherlogic/printqueue/client"
-	github "github.com/google/go-github/v50/github"
 
 	pb "github.com/brotherlogic/githubcard/proto"
 	pbgh "github.com/brotherlogic/githubcard/proto"
 	pbgs "github.com/brotherlogic/goserver/proto"
-	kmpb "github.com/brotherlogic/keymapper/proto"
 	pqpb "github.com/brotherlogic/printqueue/proto"
-	ppb "github.com/brotherlogic/proxy/proto"
 )
 
 const (
@@ -68,14 +64,10 @@ type GithubBridge struct {
 	blankAlerts    int
 	gets           int64
 	posts          int64
-	webhookcount   int64
 	issueCount     int64
 	addedCount     map[string]int64
 	lastIssue      time.Time
 	issueLock      *sync.Mutex
-	githubsecret   string
-	external       string
-	client         *github.Client
 }
 
 type httpGetter interface {
@@ -343,208 +335,6 @@ func (b *GithubBridge) visitURL(ctx context.Context, url string) (string, bool, 
 // Project is a project in the github world
 type Project struct {
 	Name string
-}
-
-// Webhook struct describing a simple webhook
-type Webhook struct {
-	ID        int      `json:"id"`
-	Name      string   `json:"name"`
-	Active    bool     `json:"active"`
-	Events    []string `json:"events"`
-	AddEvents []string `json:"add_events"`
-	Config    Config   `json:"config"`
-}
-
-// WebhookAdd struct describing a simple webhook
-type WebhookAdd struct {
-	AddEvents []string `json:"add_events"`
-	Config    Config   `json:"config"`
-}
-
-// Config struct for webhook
-type Config struct {
-	URL         string `json:"url"`
-	ContentType string `json:"content_type"`
-	InsecureSSL string `json:"insecure_ssl"`
-	Secret      string `json:"secret"`
-}
-
-func (b *GithubBridge) getWebHooks(ctx context.Context, repo string) ([]*Webhook, error) {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/hooks", repo)
-	body, _, err := b.visitURL(ctx, urlv)
-
-	if err != nil {
-		return []*Webhook{}, err
-	}
-
-	var data []*Webhook
-	err = json.Unmarshal([]byte(body), &data)
-	if err != nil {
-		return []*Webhook{}, err
-	}
-
-	result := make([]*Webhook, 0)
-	for _, d := range data {
-		if d.Name == "web" {
-			result = append(result, d)
-		}
-	}
-
-	return result, nil
-}
-
-func (b *GithubBridge) getRepo(ctx context.Context, repo string) (*RepoReturn, error) {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v", repo)
-	body, _, err := b.visitURL(ctx, urlv)
-
-	if err != nil {
-		return nil, err
-	}
-
-	data := &RepoReturn{}
-	err = json.Unmarshal([]byte(body), data)
-	if err != nil {
-		return nil, err
-	}
-
-	return data, nil
-}
-
-type BranchProtection struct {
-	Url                        string                     `json:"url"`
-	RequiredPullRequestReviews RequiredPullRequestReviews `json:"required_pull_request_reviews"`
-	RequiredStatusChecks       RequiredStatusChecks       `json:"required_status_checks"`
-	EnforceAdmins              EnforceAdmins              `json:"enforce_admins"`
-}
-
-type EnforceAdmins struct {
-	Url     string
-	Enabled bool
-}
-
-type RequiredPullRequestReviews struct {
-	RequiredApprovingReviewCount int `json:"required_approving_review_count"`
-}
-
-type RequiredStatusChecks struct {
-	Strict bool `json:"strict"`
-	Checks []Check
-}
-
-type Check struct {
-	Context string
-	AppId   int
-}
-
-func (b *GithubBridge) getBranchProtection(ctx context.Context, repo string, branch string) (*BranchProtection, error) {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/branches/%v/protection", repo, branch)
-	body, _, err := b.visitURL(ctx, urlv)
-
-	if err != nil {
-		return nil, err
-	}
-
-	data := &BranchProtection{}
-	err = json.Unmarshal([]byte(body), data)
-	if err != nil {
-		return nil, err
-	}
-
-	return data, nil
-}
-
-func (b *GithubBridge) updateBranchProtection(ctx context.Context, repo string, prot *BranchProtection) error {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/branches/main/protection", repo)
-	bytes, err := json.Marshal(prot)
-	if err != nil {
-		return err
-	}
-
-	resp, err := b.putURL(urlv, string(bytes))
-	if err != nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	_, err = ioutil.ReadAll(resp.Body)
-
-	return err
-}
-
-type RepoUpdate struct {
-	DeleteBranchOnMerge bool `json:"delete_branch_on_merge"`
-}
-
-func (b *GithubBridge) updateRepo(ctx context.Context, repo string, deleteHead bool) error {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v", repo)
-	patch := &RepoUpdate{DeleteBranchOnMerge: deleteHead}
-	bytes, err := json.Marshal(patch)
-	if err != nil {
-		return err
-	}
-
-	resp, err := b.patchURL(urlv, string(bytes))
-	if err != nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	_, err = ioutil.ReadAll(resp.Body)
-
-	return err
-}
-
-func (b *GithubBridge) updateWebHook(ctx context.Context, repo string, hook *Webhook) error {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/hooks/%v", repo, hook.ID)
-
-	nhook := &WebhookAdd{AddEvents: hook.Events, Config: Config{ContentType: hook.Config.ContentType, Secret: hook.Config.Secret, URL: hook.Config.URL}}
-	bytes, err := json.Marshal(nhook)
-	if err != nil {
-		return err
-	}
-
-	resp, err := b.patchURL(urlv, string(bytes))
-	if err != nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	_, err = ioutil.ReadAll(resp.Body)
-
-	return err
-}
-
-func (b *GithubBridge) deleteWebHook(ctx context.Context, repo string, hook *Webhook) error {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/hooks/%v", repo, hook.ID)
-
-	resp, err := b.deleteURL(urlv)
-	if err != nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	_, err = ioutil.ReadAll(resp.Body)
-
-	return err
-}
-
-func (b *GithubBridge) addWebHook(ctx context.Context, repo string, hook Webhook) error {
-	urlv := fmt.Sprintf("https://api.github.com/repos/brotherlogic/%v/hooks", repo)
-
-	bytes, err := json.Marshal(hook)
-	if err != nil {
-		return err
-	}
-
-	resp, err := b.postURL(urlv, string(bytes))
-	if err != nil {
-		return err
-	}
-
-	defer resp.Body.Close()
-	_, err = ioutil.ReadAll(resp.Body)
-
-	return err
 }
 
 // AmRequest milestone request
@@ -1084,49 +874,18 @@ func main() {
 		return
 	}
 
-	ctx, cancel := utils.ManualContext("ghc", time.Minute)
-	conn, err := b.FDialServer(ctx, "keymapper")
-	if err != nil {
-		if status.Convert(err).Code() == codes.Unknown {
-			b.CtxLog(ctx, "Keymapper")
-			log.Fatalf("Cannot reach keymapper: %v", err)
-		}
-		return
-	}
-	client := kmpb.NewKeymapperServiceClient(conn)
-	resp, err := client.Get(ctx, &kmpb.GetRequest{Key: "github_external"})
-	if err != nil {
-		if status.Convert(err).Code() == codes.Unknown || status.Convert(err).Code() == codes.InvalidArgument {
-			b.CtxLog(ctx, "External")
-			log.Fatalf("Cannot read external: %v", err)
-		}
-		return
-	}
-	b.external = resp.GetKey().GetValue()
-	cancel()
-
-	ctx, cancel = utils.ManualContext("githubs", time.Minute)
+	ctx, cancel := utils.ManualContext("githubs", time.Minute)
 	m, _, err := b.Read(ctx, "/github.com/brotherlogic/githubcard/token", &pbgh.Token{})
 	if err != nil {
 		b.CtxLog(ctx, "Token1")
 		log.Fatalf("Error reading token: %v", err)
 	}
-	cancel()
 	if len(m.(*pbgh.Token).GetToken()) == 0 {
 		b.CtxLog(ctx, "Token2")
 		log.Fatalf("Error reading token: %v", m)
 	}
 	b.accessCode = m.(*pbgh.Token).GetToken()
 	b.CtxLog(ctx, fmt.Sprintf("Read token: %v -> %v", m, b.accessCode))
-
-	cancel()
-
-	ghcctx, cancel := utils.ManualContext("client-reg", time.Hour)
-	ts := oauth2.StaticTokenSource(
-		&oauth2.Token{AccessToken: b.accessCode},
-	)
-	tc := oauth2.NewClient(ghcctx, ts)
-	b.client = github.NewClient(tc)
 	cancel()
 
 	if len(*external) > 0 {
@@ -1143,19 +902,6 @@ func main() {
 		fmt.Printf("SAVED = %v\n", b.KSclient.Save(ctx, CONFIG, tconfig))
 	} else {
 		b.getter = &prodHTTPGetter{accessToken: b.accessCode, clog: b.CtxLog}
-
-		ctx, cancel = utils.ManualContext("githubs", time.Minute)
-		m, _, err = b.Read(ctx, "/github.com/brotherlogic/github/secret", &ppb.GithubKey{})
-		if err != nil {
-			b.CtxLog(ctx, "Token")
-			log.Fatalf("Error reading token: %v", err)
-		}
-		cancel()
-		if len(m.(*ppb.GithubKey).GetKey()) == 0 {
-			b.CtxLog(ctx, "Key")
-			log.Fatalf("Error reading key: %v", m)
-		}
-		b.githubsecret = m.(*ppb.GithubKey).GetKey()
 
 		// Clean out the config before serving
 		cctx, ccancel := utils.ManualContext("githubs", time.Hour)
@@ -1188,10 +934,7 @@ func main() {
 
 		ccancel()
 		sctx, scancel := utils.ManualContext("githubs", time.Hour)
-
-		// Always register home job under a webhook
-		_, err = b.RegisterJob(sctx, &pbgh.RegisterRequest{Job: "home"})
-		scancel()
+		defer scancel()
 
 		go func() {
 			for {
