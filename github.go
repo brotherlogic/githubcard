@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -228,25 +227,6 @@ func (b *GithubBridge) readIssues(ctx context.Context) (*pbgh.Config, error) {
 
 	if config.GetTitleToIssue() == nil {
 		config.TitleToIssue = make(map[string]string)
-	}
-
-	if len(config.GetTitleToIssue()) > 50 {
-		cctx, ccancel := utils.ManualContext("githubs", time.Hour)
-		defer ccancel()
-		for title, issue := range config.GetTitleToIssue() {
-			elems := strings.Split(issue, "/")
-			num, _ := strconv.ParseInt(elems[1], 10, 32)
-			i, err := b.GetIssueLocal(cctx, "brotherlogic", elems[0], int(num))
-			b.DLog(cctx, fmt.Sprintf("Deleted %v/%v -> %v", title, issue, err))
-			if err != nil {
-				break
-			}
-
-			if i.State != pbgh.Issue_OPEN {
-				delete(config.TitleToIssue, title)
-			}
-			break
-		}
 	}
 	mapSize.Set(float64(len(config.GetTitleToIssue())))
 
@@ -785,11 +765,43 @@ func (b *GithubBridge) cleanAdded(ctx context.Context) error {
 	return nil
 }
 
+// pruneTitleToIssue removes TitleToIssue entries whose target issue is no longer
+// open in config.Issues, avoiding per-issue GitHub API calls.
+func pruneTitleToIssue(config *pbgh.Config) bool {
+	if len(config.GetTitleToIssue()) == 0 {
+		return false
+	}
+
+	openIssues := make(map[string]struct{}, len(config.GetIssues()))
+	for _, issue := range config.GetIssues() {
+		if issue.GetState() != pbgh.Issue_CLOSED && issue.GetNumber() > 0 {
+			key := fmt.Sprintf("%v/%v", issue.GetService(), issue.GetNumber())
+			openIssues[key] = struct{}{}
+		}
+	}
+
+	pruned := false
+	for title, issueKey := range config.GetTitleToIssue() {
+		if _, ok := openIssues[issueKey]; !ok {
+			delete(config.TitleToIssue, title)
+			pruned = true
+		}
+	}
+
+	mapSize.Set(float64(len(config.GetTitleToIssue())))
+	size.With(prometheus.Labels{"elem": "mapping"}).Set(float64(len(config.GetTitleToIssue())))
+	return pruned
+}
+
 func (b *GithubBridge) hardSync() {
 	sctx, scancel := utils.ManualContext("githubs", time.Hour)
 	defer scancel()
 
 	config, err := b.readIssues(sctx)
+	if err != nil {
+		b.CtxLog(sctx, fmt.Sprintf("Unable to read issues: %v", err))
+		return
+	}
 	// Pull all issues
 	exissues, err := b.GetIssues(sctx)
 	if err != nil {
@@ -840,6 +852,10 @@ func (b *GithubBridge) hardSync() {
 				adjust = true
 			}
 		}
+	}
+
+	if pruneTitleToIssue(config) {
+		adjust = true
 	}
 
 	if adjust {
@@ -910,25 +926,7 @@ func main() {
 			b.CtxLog(cctx, fmt.Sprintf("Bad read: %v", err))
 			log.Fatalf("Bad read: %v", err)
 		}
-		triggered := false
-		if len(config.GetTitleToIssue()) > 50 {
-			triggered = true
-			for title, issue := range config.GetTitleToIssue() {
-				elems := strings.Split(issue, "/")
-				num, _ := strconv.ParseInt(elems[1], 10, 32)
-				i, err := b.GetIssueLocal(cctx, "brotherlogic", elems[0], int(num))
-				b.DLog(cctx, fmt.Sprintf("Deleted %v/%v -> %v", title, issue, err))
-				if err != nil {
-					break
-				}
-
-				if i.State != pbgh.Issue_OPEN {
-					delete(config.TitleToIssue, title)
-				}
-				mapSize.Set(float64(len(config.GetTitleToIssue())))
-			}
-		}
-		if triggered {
+		if pruneTitleToIssue(config) {
 			b.saveIssues(cctx, config)
 		}
 
