@@ -29,3 +29,5 @@ _testmain.go
 githubcard
 cli/cli
 githubcard_cli/githubcard_cli
+.antigravitycli
+.devcontainer/.env.auth
