@@ -182,9 +182,9 @@ func (b GithubBridge) ReportHealth() bool {
 }
 
 func (b *GithubBridge) saveIssues(ctx context.Context, config *pbgh.Config) error {
-	if config.ExternalIP == "" {
+	if config.GetExternalIP() == "" {
 		b.CtxLog(ctx, "Save IP")
-		log.Fatalf("Trying to save without IP: %v", config)
+		return fmt.Errorf("cannot save config without external IP")
 	}
 
 	// Don't keep closed issues for more than 24 hours
@@ -898,6 +898,12 @@ func hash(s string) int32 {
 	return int32(h.Sum32())
 }
 
+type singleIssueResponse struct {
+	Title string  `json:"title"`
+	Body  *string `json:"body"`
+	State string  `json:"state"`
+}
+
 // GetIssueLocal Gets github issues for a given project
 func (b *GithubBridge) GetIssueLocal(ctx context.Context, owner string, project string, number int) (*pbgh.Issue, error) {
 	urlv := "https://api.github.com/repos/" + owner + "/" + project + "/issues/" + strconv.Itoa(number)
@@ -907,29 +913,37 @@ func (b *GithubBridge) GetIssueLocal(ctx context.Context, owner string, project 
 		return nil, err
 	}
 
-	var data map[string]interface{}
-	err = json.Unmarshal([]byte(body), &data)
-	if err != nil {
+	var resp singleIssueResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
 		return nil, err
 	}
 
-	if _, ok := data["title"]; !ok {
-		b.RaiseIssue("Bad parse", fmt.Sprintf("Bad parse %v", string(body)))
+	if resp.Title == "" {
+		b.RaiseIssue("Bad parse", fmt.Sprintf("Bad parse %v", body))
 	}
 
 	rbody := ""
-	if _, ok := data["body"]; ok {
-		rbody = fmt.Sprintf("%v", data["body"])
+	if resp.Body != nil {
+		rbody = *resp.Body
 	}
 
-	issue := &pbgh.Issue{Number: int32(number), Service: project, Title: data["title"].(string), Body: rbody}
-	if data["state"].(string) == "open" {
-		issue.State = pbgh.Issue_OPEN
-	} else {
-		issue.State = pbgh.Issue_CLOSED
+	var state pbgh.Issue_IssueState
+	switch resp.State {
+	case "open":
+		state = pbgh.Issue_OPEN
+	case "closed":
+		state = pbgh.Issue_CLOSED
+	default:
+		return nil, fmt.Errorf("unexpected issue state %q for %s/%s#%d", resp.State, owner, project, number)
 	}
 
-	return issue, nil
+	return &pbgh.Issue{
+		Number:  int32(number),
+		Service: project,
+		Title:   resp.Title,
+		Body:    rbody,
+		State:   state,
+	}, nil
 }
 
 func (b *GithubBridge) cleanAdded(ctx context.Context) error {
