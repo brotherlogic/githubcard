@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,6 +68,13 @@ type GithubBridge struct {
 	addedCount     map[string]int64
 	lastIssue      time.Time
 	issueLock      *sync.Mutex
+	closedMutex    *sync.Mutex
+	recentlyClosed map[string]time.Time
+	closing        map[string]bool
+	rateLimitMutex *sync.Mutex
+	rateLimitUntil time.Time
+	nowFn          func() time.Time
+	notifyFn       func(ctx context.Context, issue *pbgh.Issue)
 }
 
 type httpGetter interface {
@@ -106,29 +114,14 @@ func (h prodHTTPGetter) Post(url string, data string) (*http.Response, error) {
 }
 
 func (h prodHTTPGetter) Patch(url string, data string) (*http.Response, error) {
-	req, _ := http.NewRequest("PATCH", url, bytes.NewBuffer([]byte(data)))
-
-	h.prepRequest(req)
-
-	resp, err := h.getClient().Do(req)
+	req, err := http.NewRequest("PATCH", url, bytes.NewBuffer([]byte(data)))
 	if err != nil {
 		return nil, err
 	}
 
-	if resp.StatusCode != 200 {
-		defer resp.Body.Close()
-		body, err := ioutil.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
-		}
+	h.prepRequest(req)
 
-		if resp.StatusCode == 404 {
-			return nil, status.Errorf(codes.NotFound, "patch returned %v -> %v", resp.StatusCode, string(body))
-		}
-		return nil, fmt.Errorf("patch returned %v -> %v", resp.StatusCode, string(body))
-	}
-
-	return resp, err
+	return h.getClient().Do(req)
 }
 
 func (h prodHTTPGetter) Put(url string, data string) (*http.Response, error) {
@@ -165,8 +158,12 @@ func Init() *GithubBridge {
 		fails:      0,
 		added:      make(map[string]time.Time),
 		addedMutex: &sync.Mutex{},
-		addedCount: make(map[string]int64),
-		issueLock:  &sync.Mutex{},
+		addedCount:     make(map[string]int64),
+		issueLock:      &sync.Mutex{},
+		closedMutex:    &sync.Mutex{},
+		recentlyClosed: make(map[string]time.Time),
+		closing:        make(map[string]bool),
+		rateLimitMutex: &sync.Mutex{},
 	}
 	return s
 }
@@ -263,8 +260,81 @@ func (b *GithubBridge) GetState() []*pbgs.State {
 }
 
 const (
-	wait = 5 * time.Minute // Wait five minute between runs
+	wait                    = 5 * time.Minute // Wait five minute between runs
+	defaultRateLimitBackoff = time.Minute
+	recentCloseTTL          = 10 * time.Minute
 )
+
+func (b *GithubBridge) now() time.Time {
+	if b.nowFn != nil {
+		return b.nowFn()
+	}
+	return time.Now()
+}
+
+func parseRateLimitReset(resp *http.Response, now time.Time) (time.Time, bool) {
+	if resp == nil {
+		return time.Time{}, false
+	}
+
+	var resetAt time.Time
+	consider := func(candidate time.Time) {
+		if candidate.After(now) && candidate.After(resetAt) {
+			resetAt = candidate
+		}
+	}
+
+	if retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")); retryAfter != "" {
+		if secs, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && secs > 0 {
+			consider(now.Add(time.Duration(secs) * time.Second))
+		} else if parsedTime, err := http.ParseTime(retryAfter); err == nil {
+			consider(parsedTime)
+		}
+	}
+
+	if resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusTooManyRequests ||
+		strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+		if resetHdr := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); resetHdr != "" {
+			if epoch, err := strconv.ParseInt(resetHdr, 10, 64); err == nil && epoch > 0 {
+				consider(time.Unix(epoch, 0))
+			}
+		}
+	}
+
+	if !resetAt.IsZero() {
+		return resetAt, true
+	}
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return now.Add(defaultRateLimitBackoff), true
+	}
+
+	return time.Time{}, false
+}
+
+func (b *GithubBridge) isRateLimited() (time.Time, bool) {
+	if b.rateLimitMutex == nil {
+		return time.Time{}, false
+	}
+	b.rateLimitMutex.Lock()
+	defer b.rateLimitMutex.Unlock()
+	if b.rateLimitUntil.After(b.now()) {
+		return b.rateLimitUntil, true
+	}
+	return time.Time{}, false
+}
+
+func (b *GithubBridge) setRateLimitUntil(until time.Time) {
+	if b.rateLimitMutex == nil {
+		return
+	}
+	b.rateLimitMutex.Lock()
+	defer b.rateLimitMutex.Unlock()
+	if until.After(b.rateLimitUntil) {
+		b.rateLimitUntil = until
+	}
+}
 
 func (b *GithubBridge) postURL(url string, data string) (*http.Response, error) {
 	b.posts++
@@ -272,8 +342,38 @@ func (b *GithubBridge) postURL(url string, data string) (*http.Response, error) 
 }
 
 func (b *GithubBridge) patchURL(url string, data string) (*http.Response, error) {
+	if until, limited := b.isRateLimited(); limited {
+		return nil, status.Errorf(codes.ResourceExhausted, "github rate limit active until %s", until.UTC().Format(time.RFC3339))
+	}
+
 	b.posts++
-	return b.getter.Patch(url, data)
+	resp, err := b.getter.Patch(url, data)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+
+	if until, ok := parseRateLimitReset(resp, b.now()); ok {
+		b.setRateLimitUntil(until)
+	}
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != 0 {
+		var body []byte
+		if resp.Body != nil {
+			defer resp.Body.Close()
+			body, _ = ioutil.ReadAll(resp.Body)
+		}
+
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			return nil, status.Errorf(codes.NotFound, "patch returned %v -> %v", resp.StatusCode, string(body))
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			return nil, status.Errorf(codes.ResourceExhausted, "patch returned %v -> %v", resp.StatusCode, string(body))
+		default:
+			return nil, fmt.Errorf("patch returned %v -> %v", resp.StatusCode, string(body))
+		}
+	}
+
+	return resp, nil
 }
 
 func (b *GithubBridge) putURL(url string, data string) (*http.Response, error) {
@@ -640,12 +740,19 @@ type ClosePayload struct {
 }
 
 func (b *GithubBridge) DeleteIssueLocal(ctx context.Context, owner string, issue *pbgh.Issue) error {
+	if issue == nil || issue.GetNumber() <= 0 || issue.GetService() == "" {
+		return nil
+	}
+
 	payload := ClosePayload{State: "closed"}
 	bytes, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	_, err = b.patchURL(fmt.Sprintf("https://api.github.com/repos/%v/%v/issues/%v", owner, issue.GetService(), issue.GetNumber()), string(bytes))
+	resp, err := b.patchURL(fmt.Sprintf("https://api.github.com/repos/%v/%v/issues/%v", owner, issue.GetService(), issue.GetNumber()), string(bytes))
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
 
 	if err == nil && issue.GetPrintId() != "" {
 		_, err := printclient.NewPrintQueueClient(ctx)

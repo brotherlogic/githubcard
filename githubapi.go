@@ -74,43 +74,201 @@ func (g *GithubBridge) RegisterJob(ctx context.Context, in *pb.RegisterRequest) 
 	return &pb.RegisterResponse{}, nil
 }
 
+func issueKey(service string, number int32) string {
+	return fmt.Sprintf("%s/%d", service, number)
+}
+
+func removeTitleToIssueByKey(config *pb.Config, key string) {
+	if config == nil {
+		return
+	}
+	for title, val := range config.GetTitleToIssue() {
+		if val == key {
+			delete(config.TitleToIssue, title)
+		}
+	}
+}
+
+func removeIssueFromConfig(config *pb.Config, service string, number int32) (*pb.Issue, bool) {
+	if config == nil {
+		return nil, false
+	}
+	var removed *pb.Issue
+	found := false
+	for i, is := range config.Issues {
+		if is.GetService() == service && is.GetNumber() == number {
+			removed = is
+			config.Issues = append(config.Issues[:i], config.Issues[i+1:]...)
+			found = true
+			break
+		}
+	}
+	removeTitleToIssueByKey(config, issueKey(service, number))
+	return removed, found
+}
+
+func (g *GithubBridge) tryStartClosing(key string) bool {
+	if g.closedMutex == nil {
+		return true
+	}
+	g.closedMutex.Lock()
+	defer g.closedMutex.Unlock()
+
+	if g.closing != nil && g.closing[key] {
+		return false
+	}
+	if closedAt, ok := g.recentlyClosed[key]; ok {
+		if g.now().Sub(closedAt) < recentCloseTTL {
+			return false
+		}
+		delete(g.recentlyClosed, key)
+	}
+	if g.closing == nil {
+		g.closing = make(map[string]bool)
+	}
+	g.closing[key] = true
+	return true
+}
+
+func (g *GithubBridge) finishClosing(key string, closed bool) {
+	if g.closedMutex == nil {
+		return
+	}
+	g.closedMutex.Lock()
+	defer g.closedMutex.Unlock()
+
+	delete(g.closing, key)
+	if closed {
+		now := g.now()
+		for k, closedAt := range g.recentlyClosed {
+			if now.Sub(closedAt) >= recentCloseTTL {
+				delete(g.recentlyClosed, k)
+			}
+		}
+		if g.recentlyClosed == nil {
+			g.recentlyClosed = make(map[string]time.Time)
+		}
+		g.recentlyClosed[key] = now
+	}
+}
+
+func (g *GithubBridge) clearRecentlyClosed(key string) {
+	if g.closedMutex == nil {
+		return
+	}
+	g.closedMutex.Lock()
+	defer g.closedMutex.Unlock()
+	delete(g.recentlyClosed, key)
+}
+
+func (g *GithubBridge) notifySubscribers(ctx context.Context, issue *pb.Issue) {
+	if g.notifyFn != nil {
+		g.notifyFn(ctx, issue)
+		return
+	}
+
+	for _, subscriber := range addFocus(issue.GetSubscribers()) {
+		conn, err := g.FDialServer(ctx, subscriber)
+		if err == nil {
+			client := pb.NewGithubSubscriberClient(conn)
+			client.ChangeUpdate(ctx, &pb.ChangeUpdateRequest{Issue: issue})
+			conn.Close()
+		}
+	}
+}
+
 // DeleteIssue removes an issue
 func (g *GithubBridge) DeleteIssue(ctx context.Context, in *pb.DeleteRequest) (*pb.DeleteResponse, error) {
+	reqIssue := in.GetIssue()
+	if in == nil || reqIssue == nil || reqIssue.GetNumber() <= 0 || reqIssue.GetService() == "" {
+		return &pb.DeleteResponse{}, nil
+	}
+
+	key := issueKey(reqIssue.GetService(), reqIssue.GetNumber())
+	if !g.tryStartClosing(key) {
+		return &pb.DeleteResponse{}, nil
+	}
+	closed := false
+	defer func() {
+		g.finishClosing(key, closed)
+	}()
+
+	g.issueLock.Lock()
 	config, err := g.readIssues(ctx)
 	if err != nil {
+		g.issueLock.Unlock()
 		return nil, err
 	}
 
-	issue := in.GetIssue()
-	g.issueLock.Lock()
-	defer g.issueLock.Unlock()
+	var storedIssue *pb.Issue
+	foundIdx := -1
 	for i, is := range config.Issues {
-		if is.Service == in.Issue.Service && is.Number == in.Issue.Number {
-			config.Issues = append(config.Issues[:i], config.Issues[i+1:]...)
-			issue = is
-
-			err := g.saveIssues(ctx, config)
-			if err != nil {
-				return nil, err
-			}
-
+		if is.GetService() == reqIssue.GetService() && is.GetNumber() == reqIssue.GetNumber() {
+			foundIdx = i
+			storedIssue = is
 			break
 		}
 	}
 
-	issueDeletes.With(prometheus.Labels{"repo": in.Issue.GetService()}).Inc()
-
-	// Fire and forget to subscribers
-	for _, subscriber := range addFocus(issue.GetSubscribers()) {
-		conn, err := g.FDialServer(ctx, subscriber)
-		if err == nil {
-			defer conn.Close()
-			client := pb.NewGithubSubscriberClient(conn)
-			client.ChangeUpdate(ctx, &pb.ChangeUpdateRequest{Issue: issue})
-		}
+	if foundIdx == -1 {
+		g.issueLock.Unlock()
+		closed = true
+		return &pb.DeleteResponse{}, nil
 	}
 
-	return &pb.DeleteResponse{}, g.DeleteIssueLocal(ctx, "brotherlogic", issue)
+	if storedIssue.GetState() == pb.Issue_CLOSED {
+		removeIssueFromConfig(config, reqIssue.GetService(), reqIssue.GetNumber())
+		err := g.saveIssues(ctx, config)
+		g.issueLock.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		closed = true
+		return &pb.DeleteResponse{}, nil
+	}
+
+	if reqIssue.GetOrigin() == pb.Issue_FROM_RECEIVER || reqIssue.GetState() == pb.Issue_CLOSED {
+		removeIssueFromConfig(config, reqIssue.GetService(), reqIssue.GetNumber())
+		err := g.saveIssues(ctx, config)
+		g.issueLock.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		closed = true
+		issueDeletes.With(prometheus.Labels{"repo": reqIssue.GetService()}).Inc()
+		g.notifySubscribers(ctx, storedIssue)
+		return &pb.DeleteResponse{}, nil
+	}
+
+	g.issueLock.Unlock()
+
+	err = g.DeleteIssueLocal(ctx, "brotherlogic", storedIssue)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return &pb.DeleteResponse{}, err
+	}
+
+	g.issueLock.Lock()
+	config, readErr := g.readIssues(ctx)
+	var saveErr error
+	if readErr != nil {
+		saveErr = readErr
+	} else {
+		removeIssueFromConfig(config, reqIssue.GetService(), reqIssue.GetNumber())
+		saveErr = g.saveIssues(ctx, config)
+	}
+	g.issueLock.Unlock()
+
+	closed = true
+	if err != nil {
+		return &pb.DeleteResponse{}, err
+	}
+	if saveErr != nil {
+		return nil, saveErr
+	}
+
+	issueDeletes.With(prometheus.Labels{"repo": reqIssue.GetService()}).Inc()
+	g.notifySubscribers(ctx, storedIssue)
+	return &pb.DeleteResponse{}, nil
 }
 
 func addFocus(arr []string) []string {
@@ -181,6 +339,9 @@ func (g *GithubBridge) AddIssue(ctx context.Context, in *pb.Issue) (*pb.Issue, e
 		}
 
 		issue.DateAdded = time.Now().Unix()
+		if in.GetNumber() > 0 && in.GetService() != "" {
+			g.clearRecentlyClosed(issueKey(in.GetService(), in.GetNumber()))
+		}
 		return in, g.saveIssues(ctx, config)
 	}
 
@@ -246,6 +407,9 @@ func (g *GithubBridge) AddIssue(ctx context.Context, in *pb.Issue) (*pb.Issue, e
 	config.TitleToIssue[in.GetTitle()] = fmt.Sprintf("%v/%v", in.GetService(), in.GetNumber())
 	mapSize.Set(float64(len(config.GetTitleToIssue())))
 	config.Issues = append(config.Issues, in)
+	if in.GetNumber() > 0 && in.GetService() != "" {
+		g.clearRecentlyClosed(issueKey(in.GetService(), in.GetNumber()))
+	}
 	return in, g.saveIssues(ctx, config)
 }
 
