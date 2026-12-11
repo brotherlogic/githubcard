@@ -89,7 +89,7 @@ func TestHardSyncPrunesTitleToIssueOffline(t *testing.T) {
 	s.GoServer.KSclient = *keystoreclient.GetTestClient(t.TempDir())
 	getter := &recordingGetter{
 		responses: map[string]string{
-			"https://api.github.com/issues?state=open&filter=all": `[{"url":"https://api.github.com/repos/brotherlogic/repo1/issues/10","title":"Open issue","body":"body","created_at":"2026-01-01T00:00:00Z"}]`,
+			"https://api.github.com/issues?state=open&filter=all&per_page=100": `[{"url":"https://api.github.com/repos/brotherlogic/repo1/issues/10","title":"Open issue","body":"body","created_at":"2026-01-01T00:00:00Z"}]`,
 		},
 	}
 	s.getter = getter
