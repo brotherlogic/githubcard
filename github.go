@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -263,10 +264,13 @@ func (b *GithubBridge) GetState() []*pbgs.State {
 }
 
 const (
-	wait                    = 5 * time.Minute // Wait five minute between runs
-	defaultRateLimitBackoff = time.Minute
-	recentCloseTTL          = 10 * time.Minute
-	httpClientTimeout       = 30 * time.Second
+	wait                      = 5 * time.Minute // Wait five minute between runs
+	defaultRateLimitBackoff   = time.Minute
+	recentCloseTTL            = 10 * time.Minute
+	httpClientTimeout         = 30 * time.Second
+	hardSyncInterval          = time.Hour
+	rateLimitSafetyBuffer     = 5 * time.Second
+	missingResetFallbackDelay = 5 * time.Minute
 )
 
 type rateLimitError struct {
@@ -291,6 +295,14 @@ func (b *GithubBridge) now() time.Time {
 		return b.nowFn()
 	}
 	return time.Now()
+}
+
+func (b *GithubBridge) rateLimitDelay(rlErr *rateLimitError) time.Duration {
+	now := b.now()
+	if rlErr != nil && rlErr.HasReset && rlErr.ResetAt.After(now) {
+		return rlErr.ResetAt.Sub(now) + rateLimitSafetyBuffer
+	}
+	return missingResetFallbackDelay
 }
 
 func parseRateLimitResetHeader(resp *http.Response, now time.Time) (time.Time, bool) {
@@ -986,59 +998,83 @@ func pruneTitleToIssue(config *pbgh.Config) bool {
 	return pruned
 }
 
-func (b *GithubBridge) hardSync() {
+func (b *GithubBridge) hardSync() time.Duration {
 	sctx, scancel := utils.ManualContext("githubs", time.Hour)
 	defer scancel()
 
 	config, err := b.readIssues(sctx)
 	if err != nil {
 		b.CtxLog(sctx, fmt.Sprintf("Unable to read issues: %v", err))
-		return
+		return hardSyncInterval
 	}
-	// Pull all issues
+
+	// Pull all open issues across all pages
 	exissues, err := b.GetIssues(sctx)
 	if err != nil {
-		b.CtxLog(sctx, fmt.Sprintf("Issues on startup: %v", err))
-		log.Fatalf("Unable to read issues on startup: %v", err)
+		var rlErr *rateLimitError
+		if errors.As(err, &rlErr) {
+			delay := b.rateLimitDelay(rlErr)
+			b.CtxLog(sctx, fmt.Sprintf("Rate limited during hardSync GetIssues (reset=%v, hasReset=%v); deferring next sync by %v: %v", rlErr.ResetAt, rlErr.HasReset, delay, err))
+			return delay
+		}
+		b.CtxLog(sctx, fmt.Sprintf("Unable to pull issues in hardSync: %v", err))
+		return hardSyncInterval
 	}
+
 	adjust := false
+	existing := make(map[string]*pbgh.Issue, len(config.GetIssues()))
+	for _, is := range config.GetIssues() {
+		existing[issueKey(is.GetService(), is.GetNumber())] = is
+	}
+
 	for _, issue := range exissues {
-		found := false
-		for _, is := range config.GetIssues() {
-			if is.GetService() == issue.GetService() && is.GetNumber() == issue.GetNumber() {
-				found = true
-				if is.DateAdded == 0 && issue.GetDateAdded() > 0 {
-					is.DateAdded = issue.GetDateAdded()
-				}
-				break
+		key := issueKey(issue.GetService(), issue.GetNumber())
+		if is, ok := existing[key]; ok {
+			if is.DateAdded == 0 && issue.GetDateAdded() > 0 {
+				is.DateAdded = issue.GetDateAdded()
+				adjust = true
 			}
+			continue
 		}
 
-		if !found {
-			adjust = true
-			issue.Uid = time.Now().UnixNano()
-			config.Issues = append(config.Issues, issue)
-		}
+		adjust = true
+		issue.Uid = b.now().UnixNano()
+		config.Issues = append(config.Issues, issue)
+		existing[key] = issue
+	}
+
+	openSet := make(map[string]struct{}, len(exissues))
+	for _, issue := range exissues {
+		openSet[issueKey(issue.GetService(), issue.GetNumber())] = struct{}{}
 	}
 
 	for _, is := range config.GetIssues() {
-		found := false
-		for _, issue := range exissues {
-			if is.GetService() == issue.GetService() && is.GetNumber() == issue.GetNumber() {
-				found = true
-				break
+		if is.GetNumber() <= 0 {
+			if is.State != pbgh.Issue_CLOSED {
+				is.State = pbgh.Issue_CLOSED
+				adjust = true
 			}
+			continue
 		}
 
-		if is.GetNumber() == 0 {
-			is.State = pbgh.Issue_CLOSED
-		}
-
-		if !found && is.State != pbgh.Issue_CLOSED {
+		key := issueKey(is.GetService(), is.GetNumber())
+		if _, ok := openSet[key]; !ok && is.State != pbgh.Issue_CLOSED {
 			issue, err := b.GetIssueLocal(sctx, "brotherlogic", is.GetService(), int(is.GetNumber()))
 			if err != nil {
-				b.CtxLog(sctx, fmt.Sprintf("Bad issue pull: %v", err))
-				log.Fatalf("Bad issue pull")
+				var rlErr *rateLimitError
+				if errors.As(err, &rlErr) {
+					delay := b.rateLimitDelay(rlErr)
+					b.CtxLog(sctx, fmt.Sprintf("Rate limited verifying issue %s/%d (reset=%v, hasReset=%v); aborting hardSync without saving and deferring by %v: %v", is.GetService(), is.GetNumber(), rlErr.ResetAt, rlErr.HasReset, delay, err))
+					return delay
+				}
+				if status.Code(err) == codes.NotFound {
+					b.CtxLog(sctx, fmt.Sprintf("Issue %s/%d not found on GitHub; marking closed: %v", is.GetService(), is.GetNumber(), err))
+					is.State = pbgh.Issue_CLOSED
+					adjust = true
+					continue
+				}
+				b.CtxLog(sctx, fmt.Sprintf("Transient error verifying issue %s/%d; leaving state unchanged: %v", is.GetService(), is.GetNumber(), err))
+				continue
 			}
 			if is.State != issue.GetState() {
 				is.State = issue.GetState()
@@ -1052,13 +1088,13 @@ func (b *GithubBridge) hardSync() {
 	}
 
 	if adjust {
-		err := b.saveIssues(sctx, config)
-		if err != nil {
-			b.CtxLog(sctx, fmt.Sprintf("Save failure: %v", err))
-			log.Fatalf("Unable to save config on startup")
+		if err := b.saveIssues(sctx, config); err != nil {
+			b.CtxLog(sctx, fmt.Sprintf("Save failure in hardSync: %v", err))
+			return hardSyncInterval
 		}
 	}
 
+	return hardSyncInterval
 }
 
 func main() {
@@ -1129,8 +1165,8 @@ func main() {
 
 		go func() {
 			for {
-				b.hardSync()
-				time.Sleep(time.Hour)
+				delay := b.hardSync()
+				time.Sleep(delay)
 			}
 		}()
 
