@@ -157,3 +157,218 @@ func TestPruneTitleToIssue(t *testing.T) {
 		t.Errorf("expected second pruneTitleToIssue call to return false")
 	}
 }
+
+func TestSaveIssuesReturnsErrorWhenExternalIPMissing(t *testing.T) {
+	s := InitTest()
+	s.GoServer.KSclient = *keystoreclient.GetTestClient(t.TempDir())
+
+	err := s.saveIssues(context.Background(), &pb.Config{ExternalIP: ""})
+	if err == nil {
+		t.Fatalf("expected error when ExternalIP is empty, got nil")
+	}
+	if !strings.Contains(err.Error(), "external IP") {
+		t.Errorf("expected descriptive external IP error, got %v", err)
+	}
+}
+
+func TestGetIssueLocalValidOpenAndClosed(t *testing.T) {
+	tests := []struct {
+		name      string
+		number    int
+		payload   string
+		wantTitle string
+		wantBody  string
+		wantState pb.Issue_IssueState
+	}{
+		{
+			name:      "open issue with body",
+			number:    42,
+			payload:   `{"title":"Open Title","body":"Open Body","state":"open"}`,
+			wantTitle: "Open Title",
+			wantBody:  "Open Body",
+			wantState: pb.Issue_OPEN,
+		},
+		{
+			name:      "closed issue with body",
+			number:    43,
+			payload:   `{"title":"Closed Title","body":"Closed Body","state":"closed"}`,
+			wantTitle: "Closed Title",
+			wantBody:  "Closed Body",
+			wantState: pb.Issue_CLOSED,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitTest()
+			url := fmt.Sprintf("https://api.github.com/repos/brotherlogic/repo1/issues/%d", tc.number)
+			s.getter = &recordingGetter{
+				responses: map[string]string{url: tc.payload},
+			}
+
+			got, err := s.GetIssueLocal(context.Background(), "brotherlogic", "repo1", tc.number)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.GetNumber() != int32(tc.number) {
+				t.Errorf("got number %d, want %d", got.GetNumber(), tc.number)
+			}
+			if got.GetService() != "repo1" {
+				t.Errorf("got service %q, want %q", got.GetService(), "repo1")
+			}
+			if got.GetTitle() != tc.wantTitle {
+				t.Errorf("got title %q, want %q", got.GetTitle(), tc.wantTitle)
+			}
+			if got.GetBody() != tc.wantBody {
+				t.Errorf("got body %q, want %q", got.GetBody(), tc.wantBody)
+			}
+			if got.GetState() != tc.wantState {
+				t.Errorf("got state %v, want %v", got.GetState(), tc.wantState)
+			}
+		})
+	}
+}
+
+func TestGetIssueLocalNullOrOmittedBody(t *testing.T) {
+	tests := []struct {
+		name      string
+		number    int
+		payload   string
+		wantTitle string
+		wantState pb.Issue_IssueState
+	}{
+		{
+			name:      "null body",
+			number:    51,
+			payload:   `{"title":"Null Body","body":null,"state":"open"}`,
+			wantTitle: "Null Body",
+			wantState: pb.Issue_OPEN,
+		},
+		{
+			name:      "omitted body",
+			number:    52,
+			payload:   `{"title":"Omitted Body","state":"closed"}`,
+			wantTitle: "Omitted Body",
+			wantState: pb.Issue_CLOSED,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitTest()
+			url := fmt.Sprintf("https://api.github.com/repos/brotherlogic/repo1/issues/%d", tc.number)
+			s.getter = &recordingGetter{
+				responses: map[string]string{url: tc.payload},
+			}
+
+			got, err := s.GetIssueLocal(context.Background(), "brotherlogic", "repo1", tc.number)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.GetBody() != "" {
+				t.Errorf("expected empty body, got %q", got.GetBody())
+			}
+			if got.GetTitle() != tc.wantTitle {
+				t.Errorf("got title %q, want %q", got.GetTitle(), tc.wantTitle)
+			}
+			if got.GetState() != tc.wantState {
+				t.Errorf("got state %v, want %v", got.GetState(), tc.wantState)
+			}
+		})
+	}
+}
+
+func TestGetIssueLocalMissingOrEmptyTitle(t *testing.T) {
+	tests := []struct {
+		name      string
+		number    int
+		payload   string
+		wantState pb.Issue_IssueState
+	}{
+		{
+			name:      "omitted title",
+			number:    61,
+			payload:   `{"body":"Some body","state":"open"}`,
+			wantState: pb.Issue_OPEN,
+		},
+		{
+			name:      "empty title",
+			number:    62,
+			payload:   `{"title":"","body":"Some body","state":"closed"}`,
+			wantState: pb.Issue_CLOSED,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitTest()
+			url := fmt.Sprintf("https://api.github.com/repos/brotherlogic/repo1/issues/%d", tc.number)
+			s.getter = &recordingGetter{
+				responses: map[string]string{url: tc.payload},
+			}
+
+			got, err := s.GetIssueLocal(context.Background(), "brotherlogic", "repo1", tc.number)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.GetTitle() != "" {
+				t.Errorf("expected empty title, got %q", got.GetTitle())
+			}
+			if got.GetBody() != "Some body" {
+				t.Errorf("got body %q, want %q", got.GetBody(), "Some body")
+			}
+			if got.GetState() != tc.wantState {
+				t.Errorf("got state %v, want %v", got.GetState(), tc.wantState)
+			}
+		})
+	}
+}
+
+func TestGetIssueLocalInvalidResponsesReturnError(t *testing.T) {
+	tests := []struct {
+		name    string
+		number  int
+		payload string
+	}{
+		{
+			name:    "malformed json",
+			number:  71,
+			payload: `{not valid json`,
+		},
+		{
+			name:    "missing state",
+			number:  72,
+			payload: `{"title":"No State","body":"text"}`,
+		},
+		{
+			name:    "empty state",
+			number:  73,
+			payload: `{"title":"Empty State","body":"text","state":""}`,
+		},
+		{
+			name:    "unrecognized state",
+			number:  74,
+			payload: `{"title":"Bad State","body":"text","state":"unknown"}`,
+		},
+		{
+			name:    "json null document",
+			number:  75,
+			payload: `null`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := InitTest()
+			url := fmt.Sprintf("https://api.github.com/repos/brotherlogic/repo1/issues/%d", tc.number)
+			s.getter = &recordingGetter{
+				responses: map[string]string{url: tc.payload},
+			}
+
+			got, err := s.GetIssueLocal(context.Background(), "brotherlogic", "repo1", tc.number)
+			if err == nil {
+				t.Fatalf("expected error for %s, got issue %+v", tc.name, got)
+			}
+		})
+	}
+}
