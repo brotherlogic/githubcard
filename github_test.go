@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -740,4 +742,611 @@ func TestGetIssueLocalInvalidResponsesReturnError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newHardSyncTestBridge(t *testing.T, fixedNow time.Time, getter httpGetter) *GithubBridge {
+	t.Helper()
+	s := InitTest()
+	s.GoServer.KSclient = *keystoreclient.GetTestClient(t.TempDir())
+	s.nowFn = func() time.Time { return fixedNow }
+	s.getter = getter
+	return s
+}
+
+func readRawConfig(t *testing.T, s *GithubBridge) *pb.Config {
+	t.Helper()
+	data, _, err := s.GoServer.KSclient.Read(context.Background(), CONFIG, &pb.Config{})
+	if err != nil {
+		t.Fatalf("KSclient.Read failed: %v", err)
+	}
+	return data.(*pb.Config)
+}
+
+func assertConfigMatches(t *testing.T, got, want *pb.Config) {
+	t.Helper()
+	if got.GetExternalIP() != want.GetExternalIP() {
+		t.Fatalf("ExternalIP mismatch: got %q, want %q", got.GetExternalIP(), want.GetExternalIP())
+	}
+	if !reflect.DeepEqual(got.GetJobsOfInterest(), want.GetJobsOfInterest()) {
+		t.Fatalf("JobsOfInterest mismatch: got %v, want %v", got.GetJobsOfInterest(), want.GetJobsOfInterest())
+	}
+	if !reflect.DeepEqual(got.GetTitleToIssue(), want.GetTitleToIssue()) {
+		t.Fatalf("TitleToIssue mismatch: got %v, want %v", got.GetTitleToIssue(), want.GetTitleToIssue())
+	}
+	if len(got.GetIssues()) != len(want.GetIssues()) {
+		t.Fatalf("Issues length mismatch: got %d, want %d", len(got.GetIssues()), len(want.GetIssues()))
+	}
+	for i := range want.GetIssues() {
+		g := got.GetIssues()[i]
+		w := want.GetIssues()[i]
+		if g.GetService() != w.GetService() ||
+			g.GetNumber() != w.GetNumber() ||
+			g.GetTitle() != w.GetTitle() ||
+			g.GetBody() != w.GetBody() ||
+			g.GetState() != w.GetState() ||
+			g.GetDateAdded() != w.GetDateAdded() ||
+			g.GetUid() != w.GetUid() {
+			t.Fatalf("Issue[%d] mismatch:\n got: %+v\nwant: %+v", i, g, w)
+		}
+	}
+}
+
+func makeOpenIssuesJSON(issues []*pb.Issue, createdAt string) string {
+	type item struct {
+		URL       string `json:"url"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+		CreatedAt string `json:"created_at"`
+	}
+	items := make([]item, 0, len(issues))
+	for _, is := range issues {
+		items = append(items, item{
+			URL:       fmt.Sprintf("https://api.github.com/repos/brotherlogic/%s/issues/%d", is.GetService(), is.GetNumber()),
+			Title:     is.GetTitle(),
+			Body:      is.GetBody(),
+			CreatedAt: createdAt,
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func TestRateLimitDelay(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s := InitTest()
+	s.nowFn = func() time.Time { return fixedNow }
+
+	cases := []struct {
+		name string
+		err  *rateLimitError
+		want time.Duration
+	}{
+		{
+			name: "nil error falls back to 5m",
+			err:  nil,
+			want: 5 * time.Minute,
+		},
+		{
+			name: "missing reset falls back to 5m",
+			err:  &rateLimitError{HasReset: false, StatusCode: http.StatusForbidden},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "past reset falls back to 5m",
+			err:  &rateLimitError{HasReset: true, ResetAt: fixedNow.Add(-10 * time.Second)},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "reset equal to now falls back to 5m",
+			err:  &rateLimitError{HasReset: true, ResetAt: fixedNow},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "future reset adds 5s safety buffer",
+			err:  &rateLimitError{HasReset: true, ResetAt: fixedNow.Add(42 * time.Second)},
+			want: 47 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.rateLimitDelay(tc.err); got != tc.want {
+				t.Errorf("rateLimitDelay() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHardSyncSteadyStateMultiPage(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const (
+		page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+		page2URL = "https://api.github.com/issues?state=open&filter=all&per_page=100&page=2"
+		page3URL = "https://api.github.com/issues?state=open&filter=all&per_page=100&page=3"
+	)
+
+	var allIssues []*pb.Issue
+	for i := 1; i <= 250; i++ {
+		allIssues = append(allIssues, &pb.Issue{
+			Service:   "repo1",
+			Number:    int32(i),
+			Title:     fmt.Sprintf("Issue %d", i),
+			Body:      fmt.Sprintf("Body %d", i),
+			State:     pb.Issue_OPEN,
+			DateAdded: fixedNow.Add(-time.Hour).Unix(),
+			Uid:       int64(1000 + i),
+		})
+	}
+
+	getter := &paginatedTestGetter{
+		responses: map[string]stubPageResponse{
+			page1URL: {
+				headers: http.Header{"Link": []string{fmt.Sprintf(`<%s>; rel="next"`, page2URL)}},
+				body:    makeOpenIssuesJSON(allIssues[:100], "2026-12-10T11:00:00Z"),
+			},
+			page2URL: {
+				headers: http.Header{"Link": []string{fmt.Sprintf(`<%s>; rel="next"`, page3URL)}},
+				body:    makeOpenIssuesJSON(allIssues[100:200], "2026-12-10T11:00:00Z"),
+			},
+			page3URL: {
+				body: makeOpenIssuesJSON(allIssues[200:], "2026-12-10T11:00:00Z"),
+			},
+		},
+	}
+
+	s := newHardSyncTestBridge(t, fixedNow, getter)
+	cfg := &pb.Config{
+		ExternalIP:     "1.2.3.4",
+		JobsOfInterest: []string{"repo1"},
+		Issues:         allIssues,
+	}
+	if err := s.saveIssues(context.Background(), cfg); err != nil {
+		t.Fatalf("saveIssues failed: %v", err)
+	}
+
+	delay := s.hardSync()
+	if delay != time.Hour {
+		t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+	}
+	if len(getter.urls) != 3 {
+		t.Fatalf("expected exactly 3 GET calls (0 GetIssueLocal calls), got %d: %v", len(getter.urls), getter.urls)
+	}
+}
+
+func TestHardSyncReconciliationNewIssuesAndPrune(t *testing.T) {
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	const page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+	createdParsed := fixedNow.Add(-90 * time.Minute)
+	createdAt := createdParsed.Format(time.RFC3339)
+
+	getter := &paginatedTestGetter{
+		responses: map[string]stubPageResponse{
+			page1URL: {
+				body: makeOpenIssuesJSON([]*pb.Issue{
+					{Service: "repo1", Number: 1, Title: "Existing open", Body: "body1"},
+					{Service: "repo1", Number: 3, Title: "Brand new open", Body: "body3"},
+				}, createdAt),
+			},
+		},
+	}
+
+	s := newHardSyncTestBridge(t, fixedNow, getter)
+	cfg := &pb.Config{
+		ExternalIP:     "1.2.3.4",
+		JobsOfInterest: []string{"repo1"},
+		Issues: []*pb.Issue{
+			{Service: "repo1", Number: 1, Title: "Existing open", State: pb.Issue_OPEN, DateAdded: fixedNow.Add(-2 * time.Hour).Unix(), Uid: 111},
+			{Service: "repo1", Number: 2, Title: "Recent closed", State: pb.Issue_CLOSED, DateAdded: fixedNow.Add(-time.Hour).Unix(), Uid: 222},
+		},
+		TitleToIssue: map[string]string{
+			"Existing open": "repo1/1",
+			"Recent closed": "repo1/2",
+			"Stale":         "repo2/99",
+		},
+	}
+	if err := s.saveIssues(context.Background(), cfg); err != nil {
+		t.Fatalf("saveIssues failed: %v", err)
+	}
+
+	delay := s.hardSync()
+	if delay != time.Hour {
+		t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+	}
+
+	got := readRawConfig(t, s)
+	if len(got.GetIssues()) != 3 {
+		t.Fatalf("expected 3 issues, got %d: %+v", len(got.GetIssues()), got.GetIssues())
+	}
+	if got.GetIssues()[0].GetDateAdded() != fixedNow.Add(-2*time.Hour).Unix() {
+		t.Errorf("existing issue DateAdded changed unexpectedly: got %d", got.GetIssues()[0].GetDateAdded())
+	}
+	newIssue := got.GetIssues()[2]
+	if newIssue.GetService() != "repo1" || newIssue.GetNumber() != 3 {
+		t.Errorf("unexpected appended issue: %+v", newIssue)
+	}
+	if newIssue.GetUid() != fixedNow.UnixNano() {
+		t.Errorf("new issue Uid = %d, want %d", newIssue.GetUid(), fixedNow.UnixNano())
+	}
+	if newIssue.GetDateAdded() != createdParsed.Unix() {
+		t.Errorf("new issue DateAdded = %d, want %d", newIssue.GetDateAdded(), createdParsed.Unix())
+	}
+	if !reflect.DeepEqual(got.GetTitleToIssue(), map[string]string{"Existing open": "repo1/1"}) {
+		t.Errorf("unexpected pruned TitleToIssue: %v", got.GetTitleToIssue())
+	}
+}
+
+func TestHardSyncRateLimitAbortsAtomicallyAndDefers(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const (
+		page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+		page2URL = "https://api.github.com/issues?state=open&filter=all&per_page=100&page=2"
+		page3URL = "https://api.github.com/issues?state=open&filter=all&per_page=100&page=3"
+	)
+
+	cases := []struct {
+		name         string
+		responses    map[string]stubPageResponse
+		wantDelay    time.Duration
+		wantURLCount int
+	}{
+		{
+			name: "rate limit on page 1 with future X-RateLimit-Reset",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					statusCode: http.StatusForbidden,
+					headers: http.Header{
+						"X-Ratelimit-Remaining": []string{"0"},
+						"X-Ratelimit-Reset":     []string{strconv.FormatInt(fixedNow.Add(90*time.Second).Unix(), 10)},
+					},
+					body: `{"message":"API rate limit exceeded"}`,
+				},
+			},
+			wantDelay:    95 * time.Second,
+			wantURLCount: 1,
+		},
+		{
+			name: "rate limit mid-pagination on page 2 of 3",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					headers: http.Header{"Link": []string{fmt.Sprintf(`<%s>; rel="next"`, page2URL)}},
+					body:    makeOpenIssuesJSON([]*pb.Issue{{Service: "repo1", Number: 100, Title: "New"}}, "2026-12-10T11:00:00Z"),
+				},
+				page2URL: {
+					statusCode: http.StatusTooManyRequests,
+					headers:    http.Header{"Retry-After": []string{"120"}},
+					body:       `{"message":"rate limit"}`,
+				},
+				page3URL: {
+					body: `[]`,
+				},
+			},
+			wantDelay:    125 * time.Second,
+			wantURLCount: 2,
+		},
+		{
+			name: "rate limit during missing issue verification discards all mutations",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					body: makeOpenIssuesJSON([]*pb.Issue{{Service: "repo1", Number: 100, Title: "New open"}}, "2026-12-10T11:00:00Z"),
+				},
+				"https://api.github.com/repos/brotherlogic/repo1/issues/10": {
+					statusCode: http.StatusNotFound,
+					body:       `{"message":"Not Found"}`,
+				},
+				"https://api.github.com/repos/brotherlogic/repo1/issues/11": {
+					statusCode: http.StatusForbidden,
+					headers: http.Header{
+						"X-Ratelimit-Remaining": []string{"0"},
+						"X-Ratelimit-Reset":     []string{strconv.FormatInt(fixedNow.Add(60*time.Second).Unix(), 10)},
+					},
+					body: `{"message":"API rate limit exceeded"}`,
+				},
+				"https://api.github.com/repos/brotherlogic/repo1/issues/12": {
+					body: `{"title":"Should not be called","state":"closed"}`,
+				},
+			},
+			wantDelay:    65 * time.Second,
+			wantURLCount: 3, // page1 + issue 10 + issue 11 (must not call issue 12)
+		},
+		{
+			name: "rate limit without reset headers falls back to 5m",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					statusCode: http.StatusForbidden,
+					body:       `{"message":"API rate limit exceeded"}`,
+				},
+			},
+			wantDelay:    5 * time.Minute,
+			wantURLCount: 1,
+		},
+		{
+			name: "rate limit with past reset header falls back to 5m",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					statusCode: http.StatusForbidden,
+					headers: http.Header{
+						"X-Ratelimit-Remaining": []string{"0"},
+						"X-Ratelimit-Reset":     []string{strconv.FormatInt(fixedNow.Add(-30*time.Second).Unix(), 10)},
+					},
+					body: `{"message":"API rate limit exceeded"}`,
+				},
+			},
+			wantDelay:    5 * time.Minute,
+			wantURLCount: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			getter := &paginatedTestGetter{responses: tc.responses}
+			s := newHardSyncTestBridge(t, fixedNow, getter)
+
+			initialCfg := &pb.Config{
+				ExternalIP:     "1.2.3.4",
+				JobsOfInterest: []string{"repo1"},
+				Issues: []*pb.Issue{
+					{Service: "repo1", Number: 10, Title: "Missing 10", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 10},
+					{Service: "repo1", Number: 11, Title: "Missing 11", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 11},
+					{Service: "repo1", Number: 12, Title: "Missing 12", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 12},
+				},
+				TitleToIssue: map[string]string{
+					"Missing 10": "repo1/10",
+					"Missing 11": "repo1/11",
+					"Missing 12": "repo1/12",
+				},
+			}
+			if err := s.saveIssues(context.Background(), initialCfg); err != nil {
+				t.Fatalf("saveIssues failed: %v", err)
+			}
+			before := readRawConfig(t, s)
+
+			delay := s.hardSync()
+			if delay != tc.wantDelay {
+				t.Errorf("hardSync() delay = %v, want %v", delay, tc.wantDelay)
+			}
+			if len(getter.urls) != tc.wantURLCount {
+				t.Errorf("GET call count = %d, want %d (urls=%v)", len(getter.urls), tc.wantURLCount, getter.urls)
+			}
+			if !s.rateLimitUntil.IsZero() {
+				t.Errorf("expected hardSync not to mutate b.rateLimitUntil, got %v", s.rateLimitUntil)
+			}
+			assertConfigMatches(t, readRawConfig(t, s), before)
+		})
+	}
+}
+
+func TestHardSyncGetIssuesNonRateLimitErrorsAbortAtomically(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const (
+		page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+		page2URL = "https://api.github.com/issues?state=open&filter=all&per_page=100&page=2"
+	)
+
+	cases := []struct {
+		name      string
+		responses map[string]stubPageResponse
+	}{
+		{
+			name: "500 on page 1",
+			responses: map[string]stubPageResponse{
+				page1URL: {statusCode: http.StatusInternalServerError, body: "boom"},
+			},
+		},
+		{
+			name: "network error on page 1",
+			responses: map[string]stubPageResponse{
+				page1URL: {err: errors.New("connection reset")},
+			},
+		},
+		{
+			name: "malformed JSON on page 1",
+			responses: map[string]stubPageResponse{
+				page1URL: {body: "{not json"},
+			},
+		},
+		{
+			name: "500 mid-pagination on page 2",
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					headers: http.Header{"Link": []string{fmt.Sprintf(`<%s>; rel="next"`, page2URL)}},
+					body:    makeOpenIssuesJSON([]*pb.Issue{{Service: "repo1", Number: 99, Title: "New"}}, "2026-12-10T11:00:00Z"),
+				},
+				page2URL: {statusCode: http.StatusBadGateway, body: "bad gateway"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			getter := &paginatedTestGetter{responses: tc.responses}
+			s := newHardSyncTestBridge(t, fixedNow, getter)
+			cfg := &pb.Config{
+				ExternalIP:     "1.2.3.4",
+				JobsOfInterest: []string{"repo1"},
+				Issues: []*pb.Issue{
+					{Service: "repo1", Number: 10, Title: "Existing", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 10},
+				},
+				TitleToIssue: map[string]string{"Existing": "repo1/10"},
+			}
+			if err := s.saveIssues(context.Background(), cfg); err != nil {
+				t.Fatalf("saveIssues failed: %v", err)
+			}
+			before := readRawConfig(t, s)
+
+			delay := s.hardSync()
+			if delay != time.Hour {
+				t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+			}
+			assertConfigMatches(t, readRawConfig(t, s), before)
+		})
+	}
+}
+
+func TestHardSyncMissingTrackedIssueVerification(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+
+	getter := &paginatedTestGetter{
+		responses: map[string]stubPageResponse{
+			page1URL: {body: `[]`},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/10": {
+				body: `{"title":"Closed remotely","body":"b","state":"closed"}`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/11": {
+				statusCode: http.StatusNotFound,
+				body:       `{"message":"Not Found"}`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/12": {
+				body: `{"title":"Still open","body":"b","state":"open"}`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/13": {
+				statusCode: http.StatusInternalServerError,
+				body:       `server error`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/14": {
+				err: errors.New("dial timeout"),
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/15": {
+				statusCode: http.StatusForbidden,
+				body:       `{"message":"Resource not accessible by integration"}`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/16": {
+				body: `{bad json`,
+			},
+			"https://api.github.com/repos/brotherlogic/repo1/issues/17": {
+				body: `{"title":"Closed after errors","body":"b","state":"closed"}`,
+			},
+		},
+	}
+
+	s := newHardSyncTestBridge(t, fixedNow, getter)
+	cfg := &pb.Config{
+		ExternalIP:     "1.2.3.4",
+		JobsOfInterest: []string{"repo1"},
+		Issues: []*pb.Issue{
+			{Service: "repo1", Number: 10, Title: "I10", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 10},
+			{Service: "repo1", Number: 11, Title: "I11", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 11},
+			{Service: "repo1", Number: 12, Title: "I12", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 12},
+			{Service: "repo1", Number: 13, Title: "I13", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 13},
+			{Service: "repo1", Number: 14, Title: "I14", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 14},
+			{Service: "repo1", Number: 15, Title: "I15", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 15},
+			{Service: "repo1", Number: 16, Title: "I16", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 16},
+			{Service: "repo1", Number: 17, Title: "I17", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 17},
+		},
+	}
+	if err := s.saveIssues(context.Background(), cfg); err != nil {
+		t.Fatalf("saveIssues failed: %v", err)
+	}
+
+	delay := s.hardSync()
+	if delay != time.Hour {
+		t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+	}
+	if len(getter.urls) != 9 {
+		t.Fatalf("expected 9 GET calls (1 GetIssues + 8 GetIssueLocal), got %d: %v", len(getter.urls), getter.urls)
+	}
+
+	got := readRawConfig(t, s)
+	wantStates := map[int32]pb.Issue_IssueState{
+		10: pb.Issue_CLOSED,
+		11: pb.Issue_CLOSED,
+		12: pb.Issue_OPEN,
+		13: pb.Issue_OPEN,
+		14: pb.Issue_OPEN,
+		15: pb.Issue_OPEN,
+		16: pb.Issue_OPEN,
+		17: pb.Issue_CLOSED,
+	}
+	for _, is := range got.GetIssues() {
+		want, ok := wantStates[is.GetNumber()]
+		if !ok {
+			t.Fatalf("unexpected issue %+v", is)
+		}
+		if is.GetState() != want {
+			t.Errorf("issue #%d state = %v, want %v", is.GetNumber(), is.GetState(), want)
+		}
+	}
+}
+
+func TestHardSyncZeroAndNegativeIssueNumberNoAPICall(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+
+	getter := &paginatedTestGetter{
+		responses: map[string]stubPageResponse{
+			page1URL: {
+				body: makeOpenIssuesJSON([]*pb.Issue{{Service: "repo1", Number: 1, Title: "Valid"}}, "2026-12-10T11:00:00Z"),
+			},
+		},
+	}
+	s := newHardSyncTestBridge(t, fixedNow, getter)
+
+	rawCfg := &pb.Config{
+		ExternalIP:     "1.2.3.4",
+		JobsOfInterest: []string{"repo1"},
+		Issues: []*pb.Issue{
+			{Service: "repo1", Number: 0, Title: "Zero", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 100},
+			{Service: "repo1", Number: -1, Title: "Negative", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 101},
+			{Service: "repo1", Number: 1, Title: "Valid", State: pb.Issue_OPEN, DateAdded: fixedNow.Unix(), Uid: 102},
+		},
+	}
+	if err := s.GoServer.KSclient.Save(context.Background(), CONFIG, rawCfg); err != nil {
+		t.Fatalf("KSclient.Save failed: %v", err)
+	}
+
+	delay := s.hardSync()
+	if delay != time.Hour {
+		t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+	}
+	if len(getter.urls) != 1 || getter.urls[0] != page1URL {
+		t.Errorf("expected only 1 GET call to %s, got %v", page1URL, getter.urls)
+	}
+}
+
+func TestHardSyncReadAndSaveFailuresDoNotCrash(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const page1URL = "https://api.github.com/issues?state=open&filter=all&per_page=100"
+
+	t.Run("readIssues failure returns 1h without crashing or calling GitHub", func(t *testing.T) {
+		getter := &paginatedTestGetter{}
+		s := newHardSyncTestBridge(t, fixedNow, getter)
+
+		delay := s.hardSync()
+		if delay != time.Hour {
+			t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+		}
+		if len(getter.urls) != 0 {
+			t.Errorf("expected 0 GET calls on readIssues failure, got %v", getter.urls)
+		}
+	})
+
+	t.Run("saveIssues failure (empty ExternalIP) returns 1h without crashing", func(t *testing.T) {
+		getter := &paginatedTestGetter{
+			responses: map[string]stubPageResponse{
+				page1URL: {
+					body: makeOpenIssuesJSON([]*pb.Issue{{Service: "repo1", Number: 5, Title: "New"}}, "2026-12-10T11:00:00Z"),
+				},
+			},
+		}
+		s := newHardSyncTestBridge(t, fixedNow, getter)
+
+		rawCfg := &pb.Config{
+			ExternalIP:     "",
+			JobsOfInterest: []string{"repo1"},
+		}
+		if err := s.GoServer.KSclient.Save(context.Background(), CONFIG, rawCfg); err != nil {
+			t.Fatalf("KSclient.Save failed: %v", err)
+		}
+
+		delay := s.hardSync()
+		if delay != time.Hour {
+			t.Errorf("hardSync() delay = %v, want %v", delay, time.Hour)
+		}
+		if len(getter.urls) != 1 {
+			t.Errorf("expected 1 GET call, got %v", getter.urls)
+		}
+	})
 }
