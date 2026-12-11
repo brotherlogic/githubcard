@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	keystoreclient "github.com/brotherlogic/keystore/client"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/brotherlogic/githubcard/proto"
 )
@@ -155,5 +161,368 @@ func TestPruneTitleToIssue(t *testing.T) {
 	}
 	if pruneTitleToIssue(cfg) {
 		t.Errorf("expected second pruneTitleToIssue call to return false")
+	}
+}
+
+type stubGetGetter struct {
+	resp *http.Response
+	err  error
+}
+
+func (g stubGetGetter) Post(url string, data string) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected POST to %s", url)
+}
+
+func (g stubGetGetter) Patch(url string, data string) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected PATCH to %s", url)
+}
+
+func (g stubGetGetter) Put(url string, data string) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected PUT to %s", url)
+}
+
+func (g stubGetGetter) Delete(url string) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected DELETE to %s", url)
+}
+
+func (g stubGetGetter) Get(ctx context.Context, url string) (*http.Response, error) {
+	return g.resp, g.err
+}
+
+func TestProdHTTPGetterGetContextAndHeaders(t *testing.T) {
+	getter := prodHTTPGetter{accessToken: "secret-token"}
+	if got := getter.getClient().Timeout; got != httpClientTimeout {
+		t.Fatalf("expected HTTP client timeout %v, got %v", httpClientTimeout, got)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET, got %s", r.Method)
+		}
+		if got := r.Header.Get("Accept"); got != "application/vnd.github+json" {
+			t.Errorf("expected Accept header application/vnd.github+json, got %q", got)
+		}
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "brotherlogic" || pass != "secret-token" {
+			t.Errorf("unexpected BasicAuth: ok=%v user=%q pass=%q", ok, user, pass)
+		}
+
+		if r.URL.Path == "/slow" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	resp, err := getter.Get(context.Background(), server.URL+"/ok")
+	if err != nil {
+		t.Fatalf("expected normal GET to succeed, got %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("failed reading response body: %v", err)
+	}
+	if string(body) != `{"ok":true}` {
+		t.Errorf("unexpected body %q", string(body))
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if resp, err := getter.Get(canceledCtx, server.URL+"/ok"); !errors.Is(err, context.Canceled) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	deadlineCtx, deadlineCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer deadlineCancel()
+	if resp, err := getter.Get(deadlineCtx, server.URL+"/slow"); !errors.Is(err, context.DeadlineExceeded) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	if resp, err := getter.Get(context.Background(), "://bad-url"); err == nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected error for invalid URL, got nil")
+	}
+}
+
+func TestVisitURLWithHeadersRateLimitsAndErrors(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	type serverReply struct {
+		statusCode int
+		headers    http.Header
+		body       string
+	}
+
+	var currentReply serverReply
+	var requestCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		for k, vals := range currentReply.headers {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(currentReply.statusCode)
+		_, _ = w.Write([]byte(currentReply.body))
+	}))
+	defer server.Close()
+
+	s := Init()
+	s.getter = prodHTTPGetter{accessToken: "tok"}
+	s.nowFn = func() time.Time { return fixedNow }
+
+	rateLimitCases := []struct {
+		name         string
+		reply        serverReply
+		wantStatus   int
+		wantHasReset bool
+		wantResetAt  time.Time
+	}{
+		{
+			name: "429 Retry-After delta seconds",
+			reply: serverReply{
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Retry-After": []string{"90"}},
+				body:       `{"message":"rate limit"}`,
+			},
+			wantStatus:   http.StatusTooManyRequests,
+			wantHasReset: true,
+			wantResetAt:  fixedNow.Add(90 * time.Second),
+		},
+		{
+			name: "429 Retry-After HTTP-date",
+			reply: serverReply{
+				statusCode: http.StatusTooManyRequests,
+				headers:    http.Header{"Retry-After": []string{fixedNow.Add(120 * time.Second).UTC().Format(http.TimeFormat)}},
+				body:       `{"message":"too many requests"}`,
+			},
+			wantStatus:   http.StatusTooManyRequests,
+			wantHasReset: true,
+			wantResetAt:  fixedNow.Add(120 * time.Second),
+		},
+		{
+			name: "403 X-RateLimit-Remaining 0 and X-RateLimit-Reset",
+			reply: serverReply{
+				statusCode: http.StatusForbidden,
+				headers: http.Header{
+					"X-Ratelimit-Remaining": []string{"0"},
+					"X-Ratelimit-Reset":     []string{strconv.FormatInt(fixedNow.Add(300*time.Second).Unix(), 10)},
+				},
+				body: `{"message":"API rate limit exceeded"}`,
+			},
+			wantStatus:   http.StatusForbidden,
+			wantHasReset: true,
+			wantResetAt:  fixedNow.Add(300 * time.Second),
+		},
+		{
+			name: "403 rate limit body without reset headers",
+			reply: serverReply{
+				statusCode: http.StatusForbidden,
+				body:       `{"message":"API rate limit exceeded"}`,
+			},
+			wantStatus:   http.StatusForbidden,
+			wantHasReset: false,
+		},
+		{
+			name: "403 rate limit body with past X-RateLimit-Reset",
+			reply: serverReply{
+				statusCode: http.StatusForbidden,
+				headers: http.Header{
+					"X-Ratelimit-Remaining": []string{"0"},
+					"X-Ratelimit-Reset":     []string{strconv.FormatInt(fixedNow.Add(-60*time.Second).Unix(), 10)},
+				},
+				body: `{"message":"API rate limit exceeded"}`,
+			},
+			wantStatus:   http.StatusForbidden,
+			wantHasReset: false,
+		},
+	}
+
+	for _, tc := range rateLimitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !s.rateLimitUntil.IsZero() {
+				t.Fatalf("expected zero rateLimitUntil before call, got %v", s.rateLimitUntil)
+			}
+			currentReply = tc.reply
+
+			body, hdrs, err := s.visitURLWithHeaders(context.Background(), server.URL)
+			if err == nil {
+				t.Fatalf("expected *rateLimitError, got nil")
+			}
+			var rlErr *rateLimitError
+			if !errors.As(err, &rlErr) {
+				t.Fatalf("expected *rateLimitError, got %T: %v", err, err)
+			}
+			if rlErr.StatusCode != tc.wantStatus {
+				t.Errorf("expected StatusCode %d, got %d", tc.wantStatus, rlErr.StatusCode)
+			}
+			if rlErr.HasReset != tc.wantHasReset {
+				t.Errorf("expected HasReset=%v, got %v", tc.wantHasReset, rlErr.HasReset)
+			}
+			if tc.wantHasReset {
+				if !rlErr.ResetAt.Equal(tc.wantResetAt) {
+					t.Errorf("expected ResetAt %v, got %v", tc.wantResetAt, rlErr.ResetAt)
+				}
+			} else if !rlErr.ResetAt.IsZero() {
+				t.Errorf("expected zero ResetAt when HasReset=false, got %v", rlErr.ResetAt)
+			}
+			if body != tc.reply.body {
+				t.Errorf("expected body %q, got %q", tc.reply.body, body)
+			}
+			if hdrs == nil {
+				t.Errorf("expected non-nil headers")
+			}
+			if !s.rateLimitUntil.IsZero() {
+				t.Errorf("expected visitURLWithHeaders not to mutate rateLimitUntil, got %v", s.rateLimitUntil)
+			}
+			if _, limited := s.isRateLimited(); limited {
+				t.Errorf("expected isRateLimited() to remain false")
+			}
+		})
+	}
+
+	t.Run("403 permission error is not rateLimitError", func(t *testing.T) {
+		currentReply = serverReply{
+			statusCode: http.StatusForbidden,
+			body:       `{"message":"Resource not accessible by integration"}`,
+		}
+		_, _, err := s.visitURLWithHeaders(context.Background(), server.URL)
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		var rlErr *rateLimitError
+		if errors.As(err, &rlErr) {
+			t.Fatalf("did not expect *rateLimitError for permission 403, got %+v", rlErr)
+		}
+	})
+
+	t.Run("404 returns codes.NotFound", func(t *testing.T) {
+		currentReply = serverReply{
+			statusCode: http.StatusNotFound,
+			body:       `{"message":"Not Found"}`,
+		}
+		_, _, err := s.visitURLWithHeaders(context.Background(), server.URL)
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("expected codes.NotFound, got %v", err)
+		}
+	})
+
+	t.Run("500 returns regular error", func(t *testing.T) {
+		currentReply = serverReply{
+			statusCode: http.StatusInternalServerError,
+			body:       `internal error`,
+		}
+		_, _, err := s.visitURLWithHeaders(context.Background(), server.URL)
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if status.Code(err) == codes.NotFound {
+			t.Fatalf("did not expect codes.NotFound")
+		}
+		var rlErr *rateLimitError
+		if errors.As(err, &rlErr) {
+			t.Fatalf("did not expect *rateLimitError")
+		}
+	})
+
+	t.Run("visitURLWithHeaders ignores existing rateLimitUntil", func(t *testing.T) {
+		existingUntil := fixedNow.Add(5 * time.Minute)
+		s.setRateLimitUntil(existingUntil)
+		beforeCount := requestCount
+
+		currentReply = serverReply{
+			statusCode: http.StatusTooManyRequests,
+			headers:    http.Header{"Retry-After": []string{"600"}},
+			body:       `rate limited`,
+		}
+		_, _, err := s.visitURLWithHeaders(context.Background(), server.URL)
+		var rlErr *rateLimitError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("expected *rateLimitError, got %v", err)
+		}
+		if requestCount != beforeCount+1 {
+			t.Errorf("expected GET to execute despite active rateLimitUntil; count before=%d after=%d", beforeCount, requestCount)
+		}
+		if !s.rateLimitUntil.Equal(existingUntil) {
+			t.Errorf("expected rateLimitUntil to remain %v, got %v", existingUntil, s.rateLimitUntil)
+		}
+	})
+}
+
+func TestVisitURLPreservesHasLinkBehavior(t *testing.T) {
+	var sendLink bool
+	var statusCode int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sendLink {
+			w.Header().Set("Link", `<https://api.github.com/issues?page=2>; rel="next"`)
+		}
+		w.WriteHeader(statusCode)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+
+	s := Init()
+	s.getter = prodHTTPGetter{accessToken: "tok"}
+
+	sendLink = true
+	statusCode = http.StatusOK
+	body, hasLink, err := s.visitURL(context.Background(), server.URL)
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if !hasLink {
+		t.Errorf("expected hasLink=true when Link header present")
+	}
+	if body != `[]` {
+		t.Errorf("expected body [], got %q", body)
+	}
+
+	sendLink = false
+	body, hasLink, err = s.visitURL(context.Background(), server.URL)
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if hasLink {
+		t.Errorf("expected hasLink=false when Link header absent")
+	}
+	if body != `[]` {
+		t.Errorf("expected body [], got %q", body)
+	}
+
+	sendLink = true
+	statusCode = http.StatusInternalServerError
+	_, hasLink, err = s.visitURL(context.Background(), server.URL)
+	if err == nil {
+		t.Fatalf("expected error on 500")
+	}
+	if hasLink {
+		t.Errorf("expected hasLink=false on error")
+	}
+
+	// Nil resp.Body with StatusCode 0 (testFileGetter compatibility) and nil response guard
+	s.getter = stubGetGetter{resp: &http.Response{StatusCode: 0, Body: nil}}
+	body, _, err = s.visitURLWithHeaders(context.Background(), "http://example.invalid")
+	if err != nil || body != "" {
+		t.Errorf("expected empty body and nil error for StatusCode 0 with nil Body, got body=%q err=%v", body, err)
+	}
+
+	s.getter = stubGetGetter{resp: nil, err: nil}
+	if _, _, err := s.visitURLWithHeaders(context.Background(), "http://example.invalid"); err == nil {
+		t.Errorf("expected error for nil response, got nil")
 	}
 }

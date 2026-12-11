@@ -95,7 +95,7 @@ func (h prodHTTPGetter) getClient() *http.Client {
 	//defer cancel()
 	//return oauth2.NewClient(ctx, oauth2.StaticTokenSource(
 	//	&oauth2.Token{AccessToken: h.accessToken}))
-	return &http.Client{}
+	return &http.Client{Timeout: httpClientTimeout}
 }
 
 func (h prodHTTPGetter) prepRequest(req *http.Request) {
@@ -141,7 +141,10 @@ func (h prodHTTPGetter) Delete(url string) (*http.Response, error) {
 }
 
 func (h prodHTTPGetter) Get(ctx context.Context, url string) (*http.Response, error) {
-	req, _ := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	h.prepRequest(req)
 
@@ -263,7 +266,25 @@ const (
 	wait                    = 5 * time.Minute // Wait five minute between runs
 	defaultRateLimitBackoff = time.Minute
 	recentCloseTTL          = 10 * time.Minute
+	httpClientTimeout       = 30 * time.Second
 )
+
+type rateLimitError struct {
+	ResetAt    time.Time
+	HasReset   bool
+	StatusCode int
+	Body       string
+}
+
+func (e *rateLimitError) Error() string {
+	if e == nil {
+		return "github rate limit exceeded"
+	}
+	if e.HasReset {
+		return fmt.Sprintf("github rate limit exceeded (status %d, reset %s): %s", e.StatusCode, e.ResetAt.UTC().Format(time.RFC3339), e.Body)
+	}
+	return fmt.Sprintf("github rate limit exceeded (status %d): %s", e.StatusCode, e.Body)
+}
 
 func (b *GithubBridge) now() time.Time {
 	if b.nowFn != nil {
@@ -272,7 +293,7 @@ func (b *GithubBridge) now() time.Time {
 	return time.Now()
 }
 
-func parseRateLimitReset(resp *http.Response, now time.Time) (time.Time, bool) {
+func parseRateLimitResetHeader(resp *http.Response, now time.Time) (time.Time, bool) {
 	if resp == nil {
 		return time.Time{}, false
 	}
@@ -306,11 +327,41 @@ func parseRateLimitReset(resp *http.Response, now time.Time) (time.Time, bool) {
 		return resetAt, true
 	}
 
+	return time.Time{}, false
+}
+
+func parseRateLimitReset(resp *http.Response, now time.Time) (time.Time, bool) {
+	if resp == nil {
+		return time.Time{}, false
+	}
+
+	if resetAt, ok := parseRateLimitResetHeader(resp, now); ok {
+		return resetAt, true
+	}
+
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return now.Add(defaultRateLimitBackoff), true
 	}
 
 	return time.Time{}, false
+}
+
+func isRateLimitResponse(resp *http.Response, body []byte) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		if strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+			strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
+			strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")) != "" ||
+			strings.Contains(strings.ToLower(string(body)), "rate limit") {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *GithubBridge) isRateLimited() (time.Time, bool) {
@@ -386,30 +437,51 @@ func (b *GithubBridge) deleteURL(url string) (*http.Response, error) {
 	return b.getter.Delete(url)
 }
 
-func (b *GithubBridge) visitURL(ctx context.Context, url string) (string, bool, error) {
+func (b *GithubBridge) visitURLWithHeaders(ctx context.Context, url string) (string, http.Header, error) {
 	b.gets++
 
 	resp, err := b.getter.Get(ctx, url)
 	if err != nil {
-		return "", false, err
+		return "", nil, err
+	}
+	if resp == nil {
+		return "", nil, fmt.Errorf("empty response for %s", url)
 	}
 
-	defer resp.Body.Close()
-	body, err := ioutil.ReadAll(resp.Body)
-
-	if err != nil {
-		return "", false, err
-	}
-
-	if resp.StatusCode != 200 && resp.StatusCode != 0 {
-		if resp.StatusCode == 404 {
-			return string(body), false, status.Errorf(codes.NotFound, "Non 200 return (%v) -> %v", resp.StatusCode, string(body))
+	var body []byte
+	if resp.Body != nil {
+		defer resp.Body.Close()
+		body, err = ioutil.ReadAll(resp.Body)
+		if err != nil {
+			return "", resp.Header, err
 		}
-
-		return string(body), false, fmt.Errorf("Non 200 return (%v) -> %v", resp.StatusCode, string(body))
 	}
 
-	return string(body), len(resp.Header["Link"]) >= 1, nil
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != 0 {
+		if resp.StatusCode == http.StatusNotFound {
+			return string(body), resp.Header, status.Errorf(codes.NotFound, "Non 200 return (%v) -> %v", resp.StatusCode, string(body))
+		}
+		if isRateLimitResponse(resp, body) {
+			resetAt, hasReset := parseRateLimitResetHeader(resp, b.now())
+			return string(body), resp.Header, &rateLimitError{
+				ResetAt:    resetAt,
+				HasReset:   hasReset,
+				StatusCode: resp.StatusCode,
+				Body:       string(body),
+			}
+		}
+		return string(body), resp.Header, fmt.Errorf("Non 200 return (%v) -> %v", resp.StatusCode, string(body))
+	}
+
+	return string(body), resp.Header, nil
+}
+
+func (b *GithubBridge) visitURL(ctx context.Context, url string) (string, bool, error) {
+	body, headers, err := b.visitURLWithHeaders(ctx, url)
+	if err != nil {
+		return body, false, err
+	}
+	return body, len(headers["Link"]) >= 1, nil
 }
 
 // Project is a project in the github world
